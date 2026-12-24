@@ -158,8 +158,15 @@ PY
     sed -i "s|ResourceMonitor-Cqde7uyF.js|${RM_JS}|g" "${ROOT}/usr/trim/nginx/conf/conf.d/zz-fnos-gpu.conf"
 fi
 
-# patch index module: disable automatic update check and ignore liveupdate.check results
-IDX_JS="$(basename "$(find "${WWW}" -maxdepth 1 -name 'index-*.js' | head -1)")"
+# patch main index module: select the one containing the update-check code
+IDX_JS=""
+for cand in "${WWW}"/index-*.js; do
+    [ -f "${cand}" ] || continue
+    if grep -q "systemUpdate/CheckUpdateAfterSystemInit" "${cand}"; then
+        IDX_JS="$(basename "${cand}")"
+        break
+    fi
+done
 if [ -n "${IDX_JS}" ] && [ -f "${WWW}/${IDX_JS}" ]; then
     cp "${WWW}/${IDX_JS}" "${ROOT}/usr/local/share/fnos-gpu/${IDX_JS}"
     python3 - "${ROOT}/usr/local/share/fnos-gpu/${IDX_JS}" <<'PY'
