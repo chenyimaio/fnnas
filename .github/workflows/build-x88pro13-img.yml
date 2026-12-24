@@ -25,12 +25,19 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: Checkout our userspace patch scripts
+        uses: actions/checkout@v6
+        with:
+          path: fnos-patches
+          sparse-checkout: |
+            custom
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             gzip xz-utils zstd e2fsprogs btrfs-progs dosfstools parted gdisk \
-            kmod coreutils curl wget ca-certificates jq pigz
+            kmod coreutils curl wget ca-certificates jq pigz python3
           sudo apt-get clean
           df -h
 
@@ -41,7 +48,6 @@ jobs:
           set -euo pipefail
           mkdir -p out
           echo "Fetching latest release of ${KERNEL_REPO}:${KERNEL_TAG}"
-          gh release list --repo "${KERNEL_REPO}" --limit 5
           gh release download "${KERNEL_TAG}" --repo "${KERNEL_REPO}" --dir out --clobber \
             --pattern 'Image_v61' \
             --pattern "kmods-${KERNEL_VERSION}.tar.gz" \
@@ -59,7 +65,7 @@ jobs:
           gunzip -k base.img.gz
           ls -lh base.img
 
-      - name: Assemble flashable TF card fnOS img
+      - name: Assemble flashable TF card fnOS img + userspace patches
         run: |
           set -euo pipefail
           IMG=fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img
@@ -84,6 +90,9 @@ jobs:
           sudo tar -xzf out/kmods-${KERNEL_VERSION}.tar.gz -C /mnt/fnos-root/lib/modules/ --strip-components=1
           sudo chroot /mnt/fnos-root /sbin/depmod -a ${KERNEL_VERSION} 2>/dev/null || true
 
+          # Userspace patches: GPU icon + disable official update check red dot + DB compat
+          sudo bash fnos-patches/custom/apply-userspace.sh /mnt/fnos-root fnos-patches/custom
+
           sync
           sudo umount /mnt/fnos-boot /mnt/fnos-root || true
           sudo losetup -d "$LOOP"
@@ -95,11 +104,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: X88 Pro 13 fnOS TF img (kernel 6.1.172)
+          name: X88 Pro 13 fnOS TF img (kernel 6.1.172 + userspace patches)
           body: |
             Flashable TF-card fnOS image for X88 Pro 13 (RK3528).
             Kernel/Image/modules are pulled from latest `${{ env.KERNEL_REPO }}` Release `${{ env.KERNEL_TAG }}`.
             - HDMI 1920x1080i60, Mali-450 GPU, RK VPU, btrfs rootfs, proc IO accounting
+            - GPU icon in resource monitor (Mali-450 status writer + patched ResourceMonitor JS)
+            - Official update check red dot disabled (self-compiled kernel cannot use official updates)
+            - Idempotent first-boot DB / pgbouncer / ai_manager compatibility fixes
             - Flash `.img.gz` to TF card; do NOT run `fnnas-install` (keeps eMMC Android untouched)
           files: |
             fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz
