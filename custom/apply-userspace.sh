@@ -1,16 +1,19 @@
 #!/bin/bash
 # Apply fnOS userspace customizations inside the mounted ROOTFS of the TF-card img.
-# Runs in GitHub Actions (amd64/arm64), modifies only the ROOTFS tree, never eMMC.
+# Runs in GitHub Actions; modifies only the ROOTFS tree, never eMMC.
+#
+# Strategy (verified on real X88 Pro 13 hardware):
+#   - Patch the JS source files directly in /usr/trim/www/assets (works reliably).
+#   - Write gpu_status.json to /run (NOT /usr/trim/www/assets) so nginx's file
+#     watcher does NOT enter a reload loop; serve it via nginx conf.d alias.
 set -euo pipefail
 
 ROOT="${1:?usage: apply-userspace.sh <rootfs-mount> <patch-dir>}"
-PATCHDIR="${2:?usage: apply-userspace.sh <rootfs-mount> <patch-dir>}"
-
 WWW="${ROOT}/usr/trim/www/assets"
 mkdir -p "${WWW}"
 
 # ---------------------------------------------------------------------------
-# 1) GPU status writer (Mali-450 Utgard, vendor fallback for ARM)
+# 1) GPU status writer (Mali-450 Utgard)
 # ---------------------------------------------------------------------------
 cat > "${ROOT}/usr/local/sbin/fnos-gpu-status.py" <<'PY'
 #!/usr/bin/env python3
@@ -108,15 +111,9 @@ WantedBy=multi-user.target
 UNIT
 chmod 644 "${ROOT}/etc/systemd/system/fnos-gpu-status.service"
 
-# nginx override outside watch source (/usr/trim/www): avoids nginx reload loop
+# nginx alias ONLY for /assets/gpu_status.json (from /run, outside www watch tree)
 mkdir -p "${ROOT}/usr/trim/nginx/conf/conf.d"
 cat > "${ROOT}/usr/trim/nginx/conf/conf.d/zz-fnos-gpu.conf" <<'CONF'
-location = /assets/ResourceMonitor-Cqde7uyF.js {
-    alias /usr/local/share/fnos-gpu/ResourceMonitor-Cqde7uyF.js;
-    default_type application/javascript;
-    add_header Cache-Control "no-store";
-    access_log off;
-}
 location = /assets/gpu_status.json {
     alias /run/fnos-gpu-status.json;
     default_type application/json;
@@ -126,39 +123,41 @@ location = /assets/gpu_status.json {
 CONF
 
 # ---------------------------------------------------------------------------
-# 2) Frontend JS patches (nginx alias serves patched copies; watch source untouched)
-#    File names are auto-detected in CI by parsing index.html / lazy imports.
+# 2) Patch ResourceMonitor JS IN PLACE (both 1.1.31 and 1.2.1202 patterns)
 # ---------------------------------------------------------------------------
-mkdir -p "${ROOT}/usr/local/share/fnos-gpu"
-
-# patch ResourceMonitor module: fetch our gpu_status.json + vendor fallback
-RM_JS="$(basename "$(find "${WWW}" -maxdepth 1 -name 'ResourceMonitor-*.js' | head -1)")"
-if [ -n "${RM_JS}" ] && [ -f "${WWW}/${RM_JS}" ]; then
-    cp "${WWW}/${RM_JS}" "${ROOT}/usr/local/share/fnos-gpu/${RM_JS}"
-    python3 - "${ROOT}/usr/local/share/fnos-gpu/${RM_JS}" <<'PY'
+RM_JS=""
+for cand in "${WWW}"/ResourceMonitor-*.js; do
+    [ -f "${cand}" ] || continue
+    if grep -q "resmoGpu" "${cand}"; then
+        RM_JS="$(basename "${cand}")"
+        break
+    fi
+done
+if [ -n "${RM_JS}" ]; then
+    python3 - "${WWW}/${RM_JS}" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p, "r", encoding="utf-8").read()
-old1 = "se.resmoGpu({},{timeout:1e3})"
-new1 = "fetch('/assets/gpu_status.json?t='+Date.now(),{cache:'no-store'}).then(e=>e.json())"
-if old1 in s:
-    s = s.replace(old1, new1, 1)
-elif new1 not in s:
-    raise SystemExit("GPU fetch patch target not found: " + p)
-old2 = "ls[n.vendorId]"
-new2 = "(ls[n.vendorId]||n.vendor)"
-if old2 in s:
-    s = s.replace(old2, new2, 1)
-elif new2 not in s:
-    raise SystemExit("GPU vendor patch target not found: " + p)
-open(p, "w", encoding="utf-8").write(s)
-print("PATCHED", p, len(s))
+# 1.1.31: se.resmoGpu({},{timeout:1e3}).then(a=>{...})
+# 1.2.1202: b.resmoGpu({},{timeout:1e3}).then(
+import re
+s2, n1 = re.subn(r'[A-Za-z0-9_$]+\.resmoGpu\(\{\},\{timeout:1e3\}\)\.then\(',
+                 "fetch('/assets/gpu_status.json?t='+Date.now(),{cache:'no-store'}).then(e=>e.json()).then(",
+                 s, count=1)
+# vendor fallback: 1.1.31 uses ls[n.vendorId], 1.2.1202 uses Ve[a.vendorId]
+s3, n2 = re.subn(r'\bls\[n\.vendorId\]', '(ls[n.vendorId]||n.vendor)', s2, count=1)
+if n2 == 0:
+    s3, n2 = re.subn(r'\bVe\[a\.vendorId\]', '(Ve[a.vendorId]||a.vendor)', s2, count=1)
+print("GPU PATCH", p, "fetch", n1, "vendor", n2, "len", len(s3))
+if n1 != 1 or n2 != 1:
+    raise SystemExit("GPU patch targets not found: " + p)
+open(p, "w", encoding="utf-8").write(s3)
 PY
-    # Update nginx conf alias to detected filename
-    sed -i "s|ResourceMonitor-Cqde7uyF.js|${RM_JS}|g" "${ROOT}/usr/trim/nginx/conf/conf.d/zz-fnos-gpu.conf"
 fi
 
-# patch main index module: select the one containing the update-check code
+# ---------------------------------------------------------------------------
+# 3) Patch main index JS IN PLACE: disable update-check red dot
+# ---------------------------------------------------------------------------
 IDX_JS=""
 for cand in "${WWW}"/index-*.js; do
     [ -f "${cand}" ] || continue
@@ -167,9 +166,8 @@ for cand in "${WWW}"/index-*.js; do
         break
     fi
 done
-if [ -n "${IDX_JS}" ] && [ -f "${WWW}/${IDX_JS}" ]; then
-    cp "${WWW}/${IDX_JS}" "${ROOT}/usr/local/share/fnos-gpu/${IDX_JS}"
-    python3 - "${ROOT}/usr/local/share/fnos-gpu/${IDX_JS}" <<'PY'
+if [ -n "${IDX_JS}" ]; then
+    python3 - "${WWW}/${IDX_JS}" <<'PY'
 import sys, re
 p = sys.argv[1]
 s = open(p, "r", encoding="utf-8").read()
@@ -178,42 +176,18 @@ s2, n1 = re.subn(r'Gdt=\(\)=>\{Va\.emit\("systemUpdate/CheckUpdateAfterSystemIni
 # 2) ignore kernel/trim/packages returned by liveupdate.check (no red dot)
 s3, n2 = re.subn(r'return Object\.keys\(l\)\.find\(c=>jXe\.includes\(c\)\)\?l:null',
                  'return Object.keys(l).find(c=>jXe.includes(c)&&false)?l:null', s2, count=1)
-print("UPDATE PATCH", p, "trigger", n1, "filter", n2)
+print("UPDATE PATCH", p, "trigger", n1, "filter", n2, "len", len(s3))
 if n1 != 1 or n2 != 1:
     raise SystemExit("update check patch targets not found: " + p)
 open(p, "w", encoding="utf-8").write(s3)
 PY
-    cat >> "${ROOT}/usr/trim/nginx/conf/conf.d/zz-fnos-gpu.conf" <<CONF
-location = /assets/${IDX_JS} {
-    alias /usr/local/share/fnos-gpu/${IDX_JS};
-    default_type application/javascript;
-    add_header Cache-Control "no-store";
-    access_log off;
-}
-CONF
 fi
 
 # ---------------------------------------------------------------------------
-# 3) PostgreSQL / ai_manager DB compatibility fixes (idempotent, apply on fresh boot)
+# 4) PostgreSQL / ai_manager DB compatibility (first-boot idempotent service)
 # ---------------------------------------------------------------------------
-mkdir -p "${ROOT}/usr/local/sbin"
-cat > "${ROOT}/usr/local/sbin/fnos-firstboot-fixes.service" <<'UNIT'
-[Unit]
-Description=fnOS X88 Pro 13 first-boot fixes (DB compat + GPU status)
-After=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/fnos-firstboot-fixes.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
 cat > "${ROOT}/usr/local/sbin/fnos-firstboot-fixes.sh" <<'SH'
 #!/bin/bash
-# Idempotent fixes applied on first boot (fresh install AND after upgrade).
 set -u
 HBA_PG=/etc/postgresql/15/main/pg_hba.conf
 HBA_POOL=/usr/trim/config/pgbouncer/pg_hba.conf
@@ -239,11 +213,24 @@ systemctl reload pgbouncer 2>/dev/null || true
 systemctl restart ai_manager 2>/dev/null || true
 SH
 chmod 755 "${ROOT}/usr/local/sbin/fnos-firstboot-fixes.sh"
+
+cat > "${ROOT}/usr/local/sbin/fnos-firstboot-fixes.service" <<'UNIT'
+[Unit]
+Description=fnOS X88 Pro 13 first-boot fixes (DB compat + GPU status)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fnos-firstboot-fixes.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 chmod 644 "${ROOT}/usr/local/sbin/fnos-firstboot-fixes.service"
 
-# Enable units via symlinks (chroot systemctl not runnable on host)
 mkdir -p "${ROOT}/etc/systemd/system/multi-user.target.wants"
 ln -sfn /etc/systemd/system/fnos-gpu-status.service "${ROOT}/etc/systemd/system/multi-user.target.wants/fnos-gpu-status.service"
 ln -sfn /usr/local/sbin/fnos-firstboot-fixes.service "${ROOT}/etc/systemd/system/multi-user.target.wants/fnos-firstboot-fixes.service"
 
-echo "USERSPACE_PATCH_OK"
+echo "USERSPACE_PATCH_OK RM=${RM_JS:-none} IDX=${IDX_JS:-none}"
