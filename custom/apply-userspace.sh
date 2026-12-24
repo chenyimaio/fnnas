@@ -36,6 +36,27 @@ for HBA in "$HBA_PG" "$HBA_POOL"; do
 done
 getent group OfficialAppUsers >/dev/null 2>&1 || groupadd OfficialAppUsers 2>/dev/null || true
 
+# fnOS 1.2.1202 passes --bitmap=lockless (6.18 kernel feature); our 6.1.172 kernel
+# does not support lockless bitmap, so wrap mdadm and strip that option.
+if [ -f /usr/trim/bin/mdadm ] && ! grep -q "mdadm.real" /usr/trim/bin/mdadm 2>/dev/null; then
+    if [ ! -f /usr/trim/bin/mdadm.real ]; then
+        cp -a /usr/trim/bin/mdadm /usr/trim/bin/mdadm.real
+    fi
+    cat > /usr/trim/bin/mdadm <<'MDADM'
+#!/bin/bash
+args=()
+skip=0
+for a in "$@"; do
+  if [ "$skip" = "1" ]; then skip=0; continue; fi
+  if [ "$a" = "--bitmap=lockless" ]; then continue; fi
+  if [ "$a" = "--bitmap" ]; then skip=1; continue; fi
+  args+=("$a")
+done
+exec /usr/trim/bin/mdadm.real "${args[@]}"
+MDADM
+    chmod 755 /usr/trim/bin/mdadm
+fi
+
 # Disable official update-check red dot (bundles may change names after updates;
 # scan all index-*.js for the update-check code and patch in place).
 IDX_JS=""
