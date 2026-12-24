@@ -105,6 +105,7 @@ jobs:
 
           # 3) Userspace overlay: official trim 1.2.1202 (native ARM Mali GPU UI)
           sudo tar --use-compress-program=zstd -xf out/trim-1.2.1202-files.tar.zst -C /mnt/fnos-root
+          echo "1.2.1202" | sudo tee /mnt/fnos-root/usr/trim/etc/version >/dev/null
           sudo python3 - /mnt/fnos-root/var/lib/dpkg/status <<'PY'
           import re, sys
           p = sys.argv[1]
@@ -126,6 +127,14 @@ jobs:
           gzip -k -f "$IMG"
           ls -lh "${IMG}.gz"
           sha256sum "${IMG}.gz" > "${IMG}.gz.sha256"
+          # GitHub Release asset limit is 2GB; split compressed image into 1.8GB parts
+          SZ=$(stat -c%s "${IMG}.gz")
+          if [ "$SZ" -gt 2000000000 ]; then
+            rm -f "${IMG}.gz.part"*
+            split -b 1800M -d -a 2 "${IMG}.gz" "${IMG}.gz.part"
+            rm -f "${IMG}.gz"
+          fi
+          ls -lh "${IMG}.gz"* 2>/dev/null || true
 
       - name: Publish flashable img to Release
         uses: softprops/action-gh-release@v2
@@ -140,9 +149,12 @@ jobs:
             - Userspace 1.2.1202 with native Mali-450 GPU UI + Red-dot update check disabled
             - Idempotent first-boot/periodic DB / pgbouncer / ai_manager compatibility fixes
             - Auto re-patch timer after future official userspace updates (kernel stays our 6.1.172)
+            - If the image is split into `.img.gz.partNN`, merge first:
+              `cat fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz.part* > fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz`
+              then verify with `sha256sum -c fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz.sha256`
             - Flash `.img.gz` to TF card; do NOT run `fnnas-install` (keeps eMMC Android untouched)
           files: |
-            fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz
+            fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz.part*
             fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
