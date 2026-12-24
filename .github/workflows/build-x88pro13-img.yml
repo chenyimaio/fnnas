@@ -1,0 +1,108 @@
+name: Build X88 Pro 13 fnOS img
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [kernel-released]
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: write
+
+env:
+  TZ: Etc/UTC
+  KERNEL_VERSION: 6.1.172
+  DTB_NAME: rk3528-x88pro13-gpu2.dtb
+  KERNEL_REPO: chenyimaio/kernel
+  KERNEL_TAG: x88pro13-kernel
+  BASE_IMG_URL: https://github.com/ophub/fnnas/releases/download/fnnas_rockchip_1253/fnnas_rockchip_x88pro13_k6.18.18_2026.09.23.img.gz
+  RELEASE_TAG: x88pro13-fnos-img
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gzip xz-utils zstd e2fsprogs btrfs-progs dosfstools parted gdisk \
+            kmod coreutils curl wget ca-certificates jq pigz
+          sudo apt-get clean
+          df -h
+
+      - name: Fetch latest kernel Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          echo "Fetching latest release of ${KERNEL_REPO}:${KERNEL_TAG}"
+          gh release list --repo "${KERNEL_REPO}" --limit 5
+          gh release download "${KERNEL_TAG}" --repo "${KERNEL_REPO}" --dir out --clobber \
+            --pattern 'Image_v61' \
+            --pattern "kmods-${KERNEL_VERSION}.tar.gz" \
+            --pattern "${DTB_NAME}" \
+            --pattern 'boot.scr'
+          ls -lh out
+          test -s out/Image_v61
+          test -s "out/kmods-${KERNEL_VERSION}.tar.gz"
+          test -s "out/${DTB_NAME}"
+          test -s out/boot.scr
+
+      - name: Download official X88 Pro 13 fnOS base image
+        run: |
+          curl -fL --retry 5 --retry-delay 3 "${BASE_IMG_URL}" -o base.img.gz
+          gunzip -k base.img.gz
+          ls -lh base.img
+
+      - name: Assemble flashable TF card fnOS img
+        run: |
+          set -euo pipefail
+          IMG=fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img
+          cp base.img "$IMG"
+          LOOP=$(sudo losetup --find --show --partscan "$IMG")
+          echo "Loop: $LOOP"
+          # Only loop-mounted TF img; NEVER touch eMMC
+          sudo mkdir -p /mnt/fnos-boot /mnt/fnos-root
+          sudo mount "${LOOP}p1" /mnt/fnos-boot
+          sudo mount -o rw,compress=zstd:1 "${LOOP}p2" /mnt/fnos-root
+
+          sudo cp out/Image_v61 /mnt/fnos-boot/Image_v61
+          sudo mkdir -p /mnt/fnos-boot/dtb/rockchip
+          sudo cp "out/${DTB_NAME}" "/mnt/fnos-boot/dtb/rockchip/${DTB_NAME}"
+          sudo cp out/boot.scr /mnt/fnos-boot/boot.scr
+          sudo cp /mnt/fnos-boot/boot.scr /mnt/fnos-boot/boot.scr.nogpu 2>/dev/null || true
+          sudo sed -i 's/console=ttyS2,1500000/console=ttyS0,1500000/g' /mnt/fnos-boot/armbianEnv.txt
+          sudo sed -i 's|^fdtfile=.*|fdtfile=rockchip/rk3528-x88pro13-gpu2.dtb|' /mnt/fnos-boot/armbianEnv.txt
+
+          sudo rm -rf /mnt/fnos-root/lib/modules/${KERNEL_VERSION}
+          sudo mkdir -p /mnt/fnos-root/lib/modules/${KERNEL_VERSION}
+          sudo tar -xzf out/kmods-${KERNEL_VERSION}.tar.gz -C /mnt/fnos-root/lib/modules/ --strip-components=1
+          sudo chroot /mnt/fnos-root /sbin/depmod -a ${KERNEL_VERSION} 2>/dev/null || true
+
+          sync
+          sudo umount /mnt/fnos-boot /mnt/fnos-root || true
+          sudo losetup -d "$LOOP"
+          gzip -k -f "$IMG"
+          ls -lh "${IMG}.gz"
+          sha256sum "${IMG}.gz" > "${IMG}.gz.sha256"
+
+      - name: Publish flashable img to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: X88 Pro 13 fnOS TF img (kernel 6.1.172)
+          body: |
+            Flashable TF-card fnOS image for X88 Pro 13 (RK3528).
+            Kernel/Image/modules are pulled from latest `${{ env.KERNEL_REPO }}` Release `${{ env.KERNEL_TAG }}`.
+            - HDMI 1920x1080i60, Mali-450 GPU, RK VPU, btrfs rootfs, proc IO accounting
+            - Flash `.img.gz` to TF card; do NOT run `fnnas-install` (keeps eMMC Android untouched)
+          files: |
+            fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz
+            fnnas_rockchip_x88pro13_k6.1.172_x88pro13-custom.img.gz.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
