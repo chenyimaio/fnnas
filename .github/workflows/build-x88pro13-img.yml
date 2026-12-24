@@ -106,16 +106,16 @@ jobs:
           # 3) Userspace overlay: official trim 1.2.1202 (native ARM Mali GPU UI)
           sudo tar --use-compress-program=zstd -xf out/trim-1.2.1202-files.tar.zst -C /mnt/fnos-root
           sudo python3 - /mnt/fnos-root/var/lib/dpkg/status <<'PY'
-import re, sys
-p = sys.argv[1]
-s = open(p, 'r', encoding='utf-8', errors='replace').read()
-s2 = re.sub(r'(Package: trim\n(?:[^\n]*\n)*?Version: )\S+', r'\g<1>1.2.1202', s, count=1)
-if s2 != s:
-    open(p, 'w', encoding='utf-8').write(s2)
-    print('dpkg status trim version -> 1.2.1202')
-else:
-    print('WARNING: trim package block not found in dpkg status')
-PY
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, 'r', encoding='utf-8', errors='replace').read()
+          s2 = re.sub(r'(Package: trim\n(?:[^\n]*\n)*?Version: )\S+', r'\g<1>1.2.1202', s, count=1)
+          if s2 != s:
+              open(p, 'w', encoding='utf-8').write(s2)
+              print('dpkg status trim version -> 1.2.1202')
+          else:
+              print('WARNING: trim package block not found in dpkg status')
+          PY
 
           # 4) Version-aware patches (update-check red dot off; DB fixes; GPU patch only on 1.1.x)
           sudo bash fnos-patches/custom/apply-userspace.sh /mnt/fnos-root
