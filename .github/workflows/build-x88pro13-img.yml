@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             gzip xz-utils zstd e2fsprogs btrfs-progs dosfstools parted gdisk \
-            kmod coreutils curl wget ca-certificates jq pigz python3 unzip u-boot-tools
+            kmod coreutils curl wget ca-certificates jq pigz python3 unzip u-boot-tools p7zip-full
           sudo apt-get clean
           df -h
 
@@ -112,11 +112,19 @@ jobs:
 
           gzip "$IMG"
           sha256sum "${IMG}.gz" > "${IMG}.gz.sha256"
-          # GitHub Release asset limit is 2GB; always split compressed image into 1.8GB parts
-          rm -f "${IMG}.gz.part"*
-          split -b 1800M -d -a 2 "${IMG}.gz" "${IMG}.gz.part"
-          rm -f "${IMG}.gz"
-          ls -lh "${IMG}.gz"* 2>/dev/null || true
+          rm -rf upload && mkdir -p upload
+          SZ=$(stat -c%s "${IMG}.gz")
+          if [ "$SZ" -le 2000000000 ]; then
+            mv "${IMG}.gz" upload/
+          else
+            # GitHub Release asset limit is 2GiB; use standard 7-Zip multi-volume archive when needed
+            rm -f "${IMG}.7z".*
+            7z a -t7z -mx=0 -v1800m "${IMG}.7z" "${IMG}.gz" >/dev/null
+            rm -f "${IMG}.gz"
+            mv "${IMG}.7z".* upload/
+          fi
+          mv "${IMG}.gz.sha256" upload/
+          ls -lh upload
 
       - name: Publish flashable img to Release
         uses: softprops/action-gh-release@v2
@@ -132,12 +140,11 @@ jobs:
             - **Official base image userspace is kept untouched** (no trim 1.2.1202 overlay, no userspace patch scripts), avoiding the bugs seen with the previous userspace overwrite flow
             - AIC8800D80 firmware + udev/usb_modeswitch rules included for the USB Wi-Fi/BT adapter
 
-            If the image is split into `.img.gz.partNN`, merge first:
-            `cat fnnas_rockchip_x88pro13_k6.18.65_x88pro13-custom.img.gz.part* > fnnas_rockchip_x88pro13_k6.18.65_x88pro13-custom.img.gz`
-            then verify with `sha256sum -c fnnas_rockchip_x88pro13_k6.18.65_x88pro13-custom.img.gz.sha256`
-            Flash the decompressed `.img` to the TF card; do NOT run `fnnas-install` (keeps eMMC Android untouched).
+            - Single `.img.gz` file when the compressed image is under GitHub's 2GB release asset limit.
+            - If a future build exceeds 2GB, it is published as standard 7-Zip volumes (`.7z.001`, `.7z.002`, ...): open `.001` with 7-Zip/WinRAR and extract to get `.img.gz`.
+            Verify: `sha256sum -c fnnas_rockchip_x88pro13_k6.18.65_x88pro13-custom.img.gz.sha256`
+            Decompress `.img.gz` to `.img`, flash `.img` to the TF card; do NOT run `fnnas-install` (keeps eMMC Android untouched).
           files: |
-            ${{ env.IMG_NAME }}.gz.part*
-            ${{ env.IMG_NAME }}.gz.sha256
+            upload/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
